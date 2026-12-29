@@ -158,12 +158,50 @@ end
 lastlines(s, n = 15) = join(last(split(rstrip(s), '\n'), n), '\n')
 errmsg(e) = e isa ErrorException ? e.msg : sprint(showerror, e)
 
+# Copy `[sources]` from the package's Project.toml into the temporary arm project's
+# `[extras]` and `[sources]` so `Pkg.develop(path = a.src)` can resolve unregistered or
+# local-path dependencies without forcing unused or test-only sources to be installed.
+function forward_sources!(p::String, src::String)
+    VERSION >= v"1.11" || return nothing
+    for f in ("JuliaProject.toml", "Project.toml")
+        path = joinpath(src, f)
+        isfile(path) || continue
+        proj = TOML.parsefile(path)
+        sources = get(proj, "sources", nothing)
+        sources isa AbstractDict && !isempty(sources) || return nothing
+        deps = get(proj, "deps", Dict{String,Any}())
+        weakdeps = get(proj, "weakdeps", Dict{String,Any}())
+        extras = get(proj, "extras", Dict{String,Any}())
+        fwd_extras = Dict{String,String}()
+        fwd_sources = Dict{String,Any}()
+        for (name, spec) in sources
+            uuid = get(deps, name, get(weakdeps, name, get(extras, name, nothing)))
+            uuid isa AbstractString || continue
+            fwd_extras[name] = uuid
+            if spec isa AbstractDict && get(spec, "path", nothing) isa AbstractString && !isabspath(spec["path"])
+                d = copy(spec)
+                d["path"] = normpath(joinpath(src, spec["path"]))
+                fwd_sources[name] = d
+            else
+                fwd_sources[name] = spec
+            end
+        end
+        isempty(fwd_sources) && return nothing
+        open(joinpath(p, "Project.toml"), "w") do io
+            TOML.print(io, Dict("extras" => fwd_extras, "sources" => fwd_sources))
+        end
+        return nothing
+    end
+    return nothing
+end
+
 # Install the task's environment for the arm: the package checkout developed into a fresh
 # project, plus the dependent from the registry. Packages and the registry go into the
 # shared depot; the untimed first precompile fills the arm's own depot.
 function setup!(cfg::Config, a::Arm, t::PkgTask)
     p = project(a, t)
     mkpath(p); mkpath(depot(a))
+    forward_sources!(p, a.src)
     code = """
         using Pkg
         Pkg.develop(path = $(repr(a.src)))

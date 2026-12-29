@@ -326,3 +326,67 @@ end
     @test o["verdict"] == "same"
     @test occursin("No robust change.", text)
 end
+
+if VERSION >= v"1.11"
+    @testset "project [sources]" begin
+        # A package depending on an unregistered subpackage via relative `[sources]`,
+        # plus a URL source entry that must be forwarded verbatim.
+        root = mktempdir()
+        function make_pkg_with_source(dir, delay)
+            sub = joinpath(dir, "lib", "UnregDep")
+            mkpath(joinpath(sub, "src"))
+            write(joinpath(sub, "Project.toml"), """
+                name = "UnregDep"
+                uuid = "a1b2c3d4-1111-4222-8333-444455556666"
+                version = "0.1.0"
+                """)
+            write(joinpath(sub, "src", "UnregDep.jl"), """
+                module UnregDep
+                g(x) = x + 1
+                $(delay > 0 ? "__init__() = sleep($delay)" : "")
+                end
+                """)
+            mkpath(joinpath(dir, "src"))
+            write(joinpath(dir, "Project.toml"), """
+                name = "TTFXSourcesFixture"
+                uuid = "b2c3d4e5-1111-4222-8333-444455556666"
+                version = "0.1.0"
+
+                [deps]
+                UnregDep = "a1b2c3d4-1111-4222-8333-444455556666"
+
+                [extras]
+                UnusedGit = "c3d4e5f6-1111-4222-8333-444455556666"
+
+                [sources]
+                UnregDep = {path = "lib/UnregDep"}
+                UnusedGit = {url = "https://example.invalid/UnusedGit.jl", rev = "main", subdir = "lib/Unused"}
+                """)
+            write(joinpath(dir, "src", "TTFXSourcesFixture.jl"), """
+                module TTFXSourcesFixture
+                using UnregDep
+                f(x) = UnregDep.g(x)
+                end
+                """)
+            return dir
+        end
+
+        pkg_dir = make_pkg_with_source(joinpath(root, "pkg"), 0)
+        p = mktempdir()
+        forward_sources!(p, pkg_dir)
+        forwarded = TOML.parsefile(joinpath(p, "Project.toml"))
+        @test forwarded["extras"]["UnregDep"] == "a1b2c3d4-1111-4222-8333-444455556666"
+        @test forwarded["sources"]["UnregDep"]["path"] == normpath(joinpath(pkg_dir, "lib", "UnregDep"))
+        @test forwarded["sources"]["UnusedGit"] == Dict("url" => "https://example.invalid/UnusedGit.jl", "rev" => "main", "subdir" => "lib/Unused")
+
+        # Full setup! + precompile resolves UnregDep from [sources] without installing UnusedGit.
+        work = mktempdir()
+        cfg = with_env(() -> config()[1], "TTFX_HEAD_DIR" => pkg_dir, "TTFX_WORK" => work)
+        arm = Arm("head", pkg_dir, joinpath(work, "head"))
+        setup!(cfg, arm, cfg.tasks[1])
+        deps = manifest_deps(project(arm, cfg.tasks[1]))
+        @test haskey(deps, "UnregDep") && !haskey(deps, "UnusedGit")
+        @test isfile(script(arm, cfg.tasks[1]))
+        @test isfile(precompile_script(arm, cfg.tasks[1]))
+    end
+end
